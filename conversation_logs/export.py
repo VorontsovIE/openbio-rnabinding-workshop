@@ -1,4 +1,4 @@
-"""Export user-facing Codex events and regenerate the offline HTML archive."""
+"""Export user-facing Codex events and regenerate HTML and Markdown."""
 
 import argparse
 import json
@@ -7,13 +7,18 @@ import shlex
 from collections import defaultdict
 from html import escape
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from uuid import UUID
 
 import mistune
 
 ARCHIVE = Path(__file__).resolve().parent
 PROJECT = ARCHIVE.parent
+FOLDER_NAMES = {
+    "01a26115-e9a5-7d00-b080-38e5f77d6cad": "Подготовка-данных-PUM2",
+    "01a26143-bde3-7713-85a2-04ed937ac59e": "Выравнивание-и-поиск-мотивов-PUM2",
+    "01a264a2-83ef-7c03-bebb-04a3ae3f85f7": "Архив-переписок-и-настройка-Codex",
+}
 STYLESHEET = """<style>
 :root{color-scheme:light dark;font:16px/1.6 system-ui,sans-serif}
 body{max-width:54rem;margin:2.5rem auto;padding:0 1.15rem;overflow-wrap:anywhere}
@@ -60,6 +65,17 @@ def content_text(blocks):
     )
 
 
+def conversation_folder(thread_id, title):
+    """Keep archived conversations at stable paths when their titles change."""
+    for journal in ARCHIVE.glob("*/conversation.jsonl"):
+        with journal.open(encoding="utf-8") as source:
+            if json.loads(source.readline())["thread_id"] == thread_id:
+                return journal.parent
+    name = FOLDER_NAMES.get(thread_id) or re.sub(r"[^\w-]+", "-", title).strip("-")[:80]
+    path = ARCHIVE / (name or thread_id)
+    return ARCHIVE / f"{path.name}-{thread_id}" if path.exists() else path
+
+
 def export_record(path, titles):
     """Project the rollout onto completed UI items in their recorded order."""
     rows = []
@@ -100,6 +116,9 @@ def export_record(path, titles):
         else:
             continue
         kind = item["type"]
+        if kind == "McpToolCall" and item.get("server") == "codex_tui" and item.get("tool") == "read_thread":
+            # Its diagnostic response can contain unfiltered reasoning from another thread.
+            item = {key: value for key, value in item.items() if key != "result"}
         key = (turn_id, kind, item["id"])
         if key in seen:
             continue
@@ -124,17 +143,14 @@ def export_record(path, titles):
     first_prompt = content_text(user_events[0]["item"]["content"])
     if len(user_events) == 1 and first_prompt.strip().lower() in {"ping", "pong", "пинг", "понг"}:
         return
-    snapshot = first_prompt.startswith("Собери логи всех наших разговоров по проекту")
-    if snapshot:
-        events = user_events[:1]
     title = titles.get(thread_id) or first_prompt.splitlines()[0][:100]
     header = {
         "schema_version": 1, "type": "conversation", "thread_id": thread_id,
         "title": title, "created_at": first["timestamp"], "source": meta["source"],
         "cwd": meta["cwd"],
-        "snapshot": "request_only" if snapshot else "recorded_ui_events",
+        "snapshot": "recorded_ui_events",
     }
-    folder = ARCHIVE / thread_id
+    folder = conversation_folder(thread_id, title)
     folder.mkdir(exist_ok=True)
     records = [header, *({"type": "event", **event} for event in events)]
     (folder / "conversation.jsonl").write_text(
@@ -206,6 +222,18 @@ def render_event(event, markdown):
     return f"<details><summary>{escape(label)}</summary>{body}</details>"
 
 
+def render_markdown_event(event, markdown):
+    item = event["item"]
+    kind = item["type"]
+    if kind == "UserMessage":
+        return "### Пользователь\n\n" + content_text(item["content"])
+    if kind == "AgentMessage" and item.get("phase") != "commentary":
+        return "### Codex\n\n" + content_text(item["content"])
+    if kind == "Plan":
+        return "### План\n\n" + item["text"]
+    return render_event(event, markdown)
+
+
 def render_archive():
     index = []
     for journal in sorted(ARCHIVE.glob("*/conversation.jsonl")):
@@ -221,20 +249,32 @@ def render_archive():
         note = "<p>Снимок текущего разговора на момент запроса.</p>" if header["snapshot"] == "request_only" else ""
         body = (
             '<nav><a href="../index.html">Все разговоры</a> · '
-            '<a href="conversation.jsonl">JSONL</a></nav>'
+            '<a href="conversation.md">Markdown</a> · <a href="conversation.jsonl">JSONL</a></nav>'
             f"<h1>{escape(title)}</h1><p class='meta'><time>{timestamp}</time></p>{note}"
         )
+        markdown_sections = [
+            f"# {title}",
+            "[Оглавление](../index.html) · [HTML](index.html) · [JSONL](conversation.jsonl)",
+        ]
         for number, turn in enumerate(turns.values(), 1):
             time = escape(turn[0]["timestamp"])
+            markdown_sections.append(f"## {time[:10]} · {time[11:19]} UTC")
+            markdown_sections.extend(render_markdown_event(event, markdown) for event in turn)
             body += (
                 f'<section id="turn-{number}"><h2><time datetime="{time}">'
                 f'{time[:10]} · {time[11:19]} UTC</time></h2>'
                 + "".join(render_event(event, markdown) for event in turn) + "</section>"
             )
         journal.with_name("index.html").write_text(page(title, body), encoding="utf-8")
+        journal.with_name("conversation.md").write_text(
+            "\n\n".join(section.rstrip() for section in markdown_sections) + "\n", encoding="utf-8"
+        )
+        folder_url = quote(journal.parent.name)
         index.append((
             timestamp,
-            f'<li><a href="{escape(journal.parent.name)}/index.html">{escape(title)}</a>'
+            f'<li><a href="{folder_url}/index.html">{escape(title)}</a>'
+            f' · <a href="{folder_url}/conversation.md">Markdown</a>'
+            f' · <a href="{folder_url}/conversation.jsonl">JSONL</a>'
             f' <span class="meta"> · {timestamp[:10]}</span></li>',
         ))
     body = (
